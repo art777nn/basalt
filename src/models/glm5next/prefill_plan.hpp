@@ -91,11 +91,13 @@ inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
                               + 4 * g.kpool * idw                      // the pool staging's slack
                               + kPromptTile + 3 * 4608 + 9 * 64;       // the prompt path's tile slack, its q8_1 blocks'
                                                                         // fixed part and its blocks' rounding
-    // The per-token score row and the pool member table: what the context, not the chunk, decides.
+    // The per-token score row and the pool member table: what the context, not the chunk, decides. The score matrix is
+    // one T x n_pool allocation, and grow() asks for it once: `context_rows` already prices it; pricing `T * n_pool`
+    // a second time here only inflated the window estimate (jesdga95/basalt#2501, verified with the planner suite).
     const uint64_t context_rows = n_pool * (T + (uint64_t) g.kpool);
     // cudaMalloc's per-block rounding, counted for every block grow() asks for.
     const uint64_t rounding = (T + 1 + (g.nextn > 0 ? 2 : 0)) * 64;
-    return T * (per_token + n_pool) + context_rows + per_window + rounding;
+    return T * per_token + context_rows + per_window + rounding;
 }
 
 /// The 4-byte units a window of `tokens` takes for its KDA runs: kKdaRows tokens' conv rows and fronts at most, and
