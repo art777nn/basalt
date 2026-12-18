@@ -78,6 +78,12 @@ public:
     /// link works through the whole chunk instead of only once a layer's routing is known. `ring_bytes` is what it takes
     /// (the session makes the room); `open_ring` allocates it, false when it cannot, and the chunks stage per launch.
     uint64_t ring_bytes() const;
+    /// The slot the pack's MEDIAN layer sizes: the widest ring worth asking a card's expert tier to lend. A host that
+    /// cannot lend that much narrows it with `set_ring_slot_cap`; the experts past a narrowed slot go the way the
+    /// experts past a full slot already go, so the ring stays and only the sharing of the link changes.
+    uint64_t max_ring_slot() const;
+    /// Size the ring's slot at `bytes` instead of the median (0 asks for the median). Only before `open_ring`.
+    void set_ring_slot_cap(uint64_t bytes) { ring_slot_cap_ = bytes; }
     bool open_ring();
     void close_ring();
     bool ring_on() const { return ring_ != nullptr; }
@@ -109,9 +115,11 @@ private:
     /// Queues the copy of (il, e) to `dst` on the copy stream, from wherever the tier keeps it.
     bool copy_expert(int il, int e, uint8_t* dst, std::string& err);
     /// One launch's products over the main card's rows [pos, pos + rows). When `w_gu` and `w_d` are non-null, reads
-    /// per-expert device pointers directly (zero-copy VRAM experts + staged non-VRAM experts); otherwise strided `blobs`.
+    /// per-expert device pointers directly (zero-copy VRAM experts + staged non-VRAM experts); otherwise strided `blobs`
+    /// with `stride` bytes between experts (the staged buffers' pack-wide stride, or a ring layer's own).
     void products(int il, int T, const uint8_t* blobs, const void* const* w_gu, const void* const* w_d,
-                  const int32_t* bounds, int nb, int64_t pos, int64_t rows, int64_t max_rows, float clamp);
+                  const int32_t* bounds, int nb, int64_t pos, int64_t rows, int64_t max_rows, float clamp,
+                  size_t stride);
     /// The second card's rows joined, the map uploaded and the weighted sum queued.
     bool finish(int il, int T, const float* w, float* out, bool peer, std::string& err);
 
@@ -152,7 +160,8 @@ private:
     std::vector<std::vector<int32_t>> peer_tok_;  // the second card's experts' row tokens
     // the ring
     uint8_t* ring_ = nullptr;
-    int ring_cap_ = 0;                            // experts a slot holds
+    uint64_t ring_slot_bytes_ = 0;                // bytes per ring slot (a slot holds one layer's experts)
+    uint64_t ring_slot_cap_ = 0;                  // the session narrowed the slot to this (0: the pack's median)
     int ring_layer_[2] = {-1, -1};
     bool ring_has_copy_[2] = {false, false};
     std::vector<int32_t> ring_pos_[2];            // [slot][expert] its place in the slot, -1 not in ring_

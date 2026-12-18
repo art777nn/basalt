@@ -40,6 +40,18 @@ size_t read_past(const Pack& p) {
     return past;
 }
 
+// The bytes between two ring places of one layer: the layer's own blob rounded up to whole blocks of the layer's own
+// formats and 16 bytes. The products step a layer's experts by this, so it only has to be whole blocks of THIS layer,
+// unlike the pack-wide prompt_stage_stride that every layer shares; a mixed-quant pack pays that lcm once, not per
+// ring place. 0 for a layer without experts.
+uint64_t layer_ring_stride(const ExpertLayer& e) {
+    if (!e.blob_bytes) return 0;
+    uint64_t unit = 16;
+    unit = std::lcm<uint64_t>(unit, (uint64_t) ggml_type_size((ggml_type) e.gu_type));
+    unit = std::lcm<uint64_t>(unit, (uint64_t) ggml_type_size((ggml_type) e.d_type));
+    return (e.blob_bytes + unit - 1) / unit * unit;
+}
+
 }  // namespace
 
 uint64_t prompt_stage_stride(const Pack& p) {
@@ -363,7 +375,7 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
         }
         if (staged) cudaStreamWaitEvent(stream_, B.copied, 0);
         products(il, T, zero_copy ? nullptr : B.blobs, zero_copy ? B.w_gu : nullptr, zero_copy ? B.w_d : nullptr,
-                 B.bounds, nb, pos, rows, max_rows, clamp);
+                 B.bounds, nb, pos, rows, max_rows, clamp, stride_);
         cudaEventRecord(B.done, stream_);
         b0 += (size_t) nb;
         pos += rows;
@@ -396,7 +408,8 @@ bool PromptMoe::copy_expert(int il, int e, uint8_t* dst, std::string& err) {
 }
 
 void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const* w_gu, const void* const* w_d,
-                         const int32_t* bounds, int nb, int64_t pos, int64_t rows, int64_t max_rows, float clamp) {
+                         const int32_t* bounds, int nb, int64_t pos, int64_t rows, int64_t max_rows, float clamp,
+                         size_t stride) {
     const Geometry& g = m_.geo();
     const int E = g.n_embd, F = g.n_ff_exp;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
@@ -407,7 +420,7 @@ void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const*
     p.type = el.gu_type;
     p.w_rows = 2 * (int64_t) F;
     p.w_cols = E;
-    p.expert_bytes = stride_;
+    p.expert_bytes = stride;
     p.n = nb;
     p.xq = xq1_;
     p.bounds = bounds;
@@ -423,7 +436,7 @@ void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const*
         if (nvfp4) {
             tails.ptrs = reinterpret_cast<const uint8_t* const*>(w_gu);
             tails.blobs = blobs;
-            tails.stride = stride_;
+            tails.stride = stride;
             tails.tail_off = el.blob_bytes - kernels::cpu::kNvfp4Tail;
             tails.bounds = bounds;
             tails.n = nb;
@@ -442,7 +455,7 @@ void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const*
     d.type = el.d_type;
     d.w_rows = E;
     d.w_cols = F;
-    d.expert_bytes = stride_;
+    d.expert_bytes = stride;
     d.n = nb;
     d.xq = xq2_;
     d.bounds = bounds;
@@ -472,18 +485,34 @@ bool PromptMoe::finish(int il, int T, const float* w, float* out, bool peer, std
 
 // ---- the ring
 
-uint64_t PromptMoe::ring_bytes() const {
-    // a slot holds every expert of a layer but the second card's own (the RAM share it takes is decided per chunk)
+uint64_t PromptMoe::max_ring_slot() const {
+    // a slot holds every expert of a layer but the second card's own (the RAM share it takes is decided per chunk), a
+    // layer's experts `layer_ring_stride` apart. The slot is sized for the pack's MEDIAN layer: a mixed-quant pack
+    // (a few UD-protected layers among standard ones) then keeps its ring, and the heavier layers stage the tail of
+    // their experts per launch, exactly like experts past a full slot. A single-quant pack's median is its only layer.
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
-    int most = 0;
+    std::vector<uint64_t> per_layer;
     for (int l = 0; l < g.n_model_layers(); ++l) {
         if (!m_.has_experts(l)) continue;
+        const uint64_t ls = layer_ring_stride(m_.pack().experts[(size_t) l]);
+        if (!ls) continue;
         int n = 0;
         for (int e = 0; e < g.n_expert; ++e) n += !(tier->share_for(l) && tier->locate(l, e).peer);
-        most = std::max(most, n);
+        per_layer.push_back((uint64_t) n * ls);
     }
-    return 2ull * (uint64_t) most * stride_ + read_past(m_.pack());
+    if (per_layer.empty()) return 0;
+    std::sort(per_layer.begin(), per_layer.end());
+    return per_layer[per_layer.size() / 2];
+}
+
+uint64_t PromptMoe::ring_bytes() const {
+    // two slots of the size the session settled on (the median layer, or a narrower one where the card's tier cannot
+    // lend that much), plus the read-past the copy of a layer's blob runs into
+    const uint64_t median = max_ring_slot();
+    if (!median) return 0;
+    const uint64_t slot = ring_slot_cap_ && ring_slot_cap_ < median ? ring_slot_cap_ : median;
+    return 2ull * slot + read_past(m_.pack());
 }
 
 bool PromptMoe::open_ring() {
@@ -496,7 +525,7 @@ bool PromptMoe::open_ring() {
         return false;
     }
     const size_t past = read_past(m_.pack());
-    ring_cap_ = (int) ((bytes - past) / 2 / stride_);
+    ring_slot_bytes_ = (bytes - past) / 2;
     const size_t bnd_bytes = 2 * ((size_t) g.n_expert + 1) * sizeof(int32_t);
     const size_t ptr_bytes = (size_t) g.n_expert * sizeof(void*);
     bool ok = cudaMemset(ring_ + bytes - past, 0, past) == cudaSuccess;
@@ -531,7 +560,7 @@ void PromptMoe::close_ring() {
     if (stream_) cudaStreamSynchronize(stream_);
     if (ring_) cudaFree(ring_);
     ring_ = nullptr;
-    ring_cap_ = 0;
+    ring_slot_bytes_ = 0;
     for (int i = 0; i < 2; ++i) {
         if (rb_dev_[i]) cudaFree(rb_dev_[i]);
         if (rb_pin_[i]) cudaFreeHost(rb_pin_[i]);
@@ -599,7 +628,9 @@ void PromptMoe::ring_start(int il, int T) {
     std::vector<const uint8_t*>& ptr = ring_ptr_[slot];
     pos.assign((size_t) NE, -1);
     ptr.assign((size_t) NE, nullptr);
-    uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
+    uint8_t* base = ring_ + (size_t) slot * ring_slot_bytes_;
+    const uint64_t ls = layer_ring_stride(el);
+    const int cap = ls ? (int) (ring_slot_bytes_ / ls) : 0;
     std::string err;
     int p = 0;
     bool waited = false;
@@ -612,12 +643,12 @@ void PromptMoe::ring_start(int il, int T) {
                 continue;
             }
         }
-        if (p >= ring_cap_) continue;
+        if (p >= cap) continue;
         if (!waited) {
             cudaStreamWaitEvent(copy_, ring_done_[slot], 0);   // the layer that used the slot has multiplied
             waited = true;
         }
-        uint8_t* dst = base + stride_ * (size_t) p;
+        uint8_t* dst = base + ls * (size_t) p;
         if (!copy_expert(il, e, dst, err)) break;
         pos[(size_t) e] = p++;
         ptr[(size_t) e] = dst;
@@ -637,6 +668,7 @@ bool PromptMoe::routed_ring(int il, int T, const float* x, const int32_t* ids, c
                            mmq::read_past_bytes(el.d_type, g.n_ff_exp) == 0;
     const int slot = il & 1;
     if (ring_layer_[slot] != il) ring_start(il, T);
+    const uint64_t ls = layer_ring_stride(el);
     auto n_rows = [&](int e) { return (int64_t) (start_[(size_t) e + 1] - start_[(size_t) e]); };
     const std::vector<int32_t>& pos = ring_pos_[slot];
     const std::vector<const uint8_t*>& ptr = ring_ptr_[slot];
@@ -711,7 +743,7 @@ bool PromptMoe::routed_ring(int il, int T, const float* x, const int32_t* ids, c
         if (ring_has_copy_[slot]) cudaStreamWaitEvent(stream_, ring_copied_[slot], 0);
         for (const L& l : launches)
             products(il, T, nullptr, rb_w_gu_dev_[slot] + l.w0, rb_w_d_dev_[slot] + l.w0, rb_dev_[slot] + l.b, l.n, l.r0,
-                     l.rows, l.max_rows, clamp);
+                     l.rows, l.max_rows, clamp, ls);
     } else {
         // the launches: runs of consecutive slot places, an expert with no rows taking an empty bound
         std::vector<int> by_place((size_t) n_slot, -1);
@@ -739,10 +771,10 @@ bool PromptMoe::routed_ring(int il, int T, const float* x, const int32_t* ids, c
         if (nbnd > 0)
             cudaMemcpyAsync(rb_dev_[slot], rb_pin_[slot], (size_t) nbnd * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         if (ring_has_copy_[slot]) cudaStreamWaitEvent(stream_, ring_copied_[slot], 0);
-        const uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
+        const uint8_t* base = ring_ + (size_t) slot * ring_slot_bytes_;
         for (const L& l : launches)
-            products(il, T, base + stride_ * (size_t) l.p0, nullptr, nullptr, rb_dev_[slot] + l.b, l.n, l.r0, l.rows,
-                     l.max_rows, clamp);
+            products(il, T, base + ls * (size_t) l.p0, nullptr, nullptr, rb_dev_[slot] + l.b, l.n, l.r0, l.rows,
+                     l.max_rows, clamp, ls);
     }
     cudaEventRecord(ring_done_[slot], stream_);
     // The next routed layer's copies go out once this layer's products are queued, so the card has work while this

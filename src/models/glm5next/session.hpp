@@ -100,6 +100,9 @@ private:
     /// A prompt of `total` tokens opens the prompt path's expert ring, the room for it and its chunk lent from the tier.
     void open_ring(GlmForward* f, int total);
     static constexpr int kRingTokens = 1024;   ///< the shortest prompt that reads its experts through the ring
+    /// The ring's slot is searched from the pack's median layer down by halvings, this many of them: below a quarter of
+    /// the median the ring copies too few of a layer's experts to pay for the arena the tier gives up for it.
+    static constexpr int kRingSlotHalves = 2;
 
     GlmModel& model_;
     int device_;

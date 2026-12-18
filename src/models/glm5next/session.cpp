@@ -602,21 +602,48 @@ void GlmSession::open_ring(GlmForward* f, int total) {
     const Geometry& g = model_.geo();
     const uint64_t held = f->held_bytes(), own_all = model_.footprint_bytes();
     const uint64_t own = own_all > held ? own_all - held : 0, scratch = f->scratch_units() * 4ull;
+    pm->set_ring_slot_cap(0);   // every ask starts at the pack's median; the search below is what narrows it
     core::ExpertTier* t = model_.tier();
-    if (t && t->partial_lend()) {
-        // the longest chunk the prompt can use whose room the tier can give, halving down to the ring's shortest
-        for (int want = std::min(total, prefillp::kMaxChunk); want >= kRingTokens; want /= 2) {
-            const uint64_t need = pm->ring_bytes() + window_cost(g, context_, want) + own + prefillp::kMargin;
-            const int64_t had = t->slots();
-            if (t->lend(need > scratch ? need - scratch : 0)) {
+    // A tier with no arena to lend leaves the card's own free memory to say whether the ring fits at all.
+    bool room = !t || !t->partial_lend();
+    uint64_t slot_of = 0;   // what the ring's slot ended up being, 0 while nothing was given
+    if (!room) {
+        // The longest chunk the prompt can use comes first: the room the tier frees is what the chunk's window spends,
+        // so a wide ring asked for beside a long chunk is the fastest thing that fits. Within one chunk the widest slot
+        // that fits wins: past a slot's cap a layer's experts go the way experts past a full slot already go, which
+        // costs copies, not the chunk.
+        const uint64_t median = pm->max_ring_slot();
+        const uint64_t slot_floor = median >> kRingSlotHalves;
+        for (int want = std::min(total, prefillp::kMaxChunk); median && want >= kRingTokens && !room;) {
+            const uint64_t win = window_cost(g, context_, want);
+            for (uint64_t slot = median; slot >= slot_floor; slot /= 2) {
+                pm->set_ring_slot_cap(slot);
+                const uint64_t need = pm->ring_bytes() + win + own + prefillp::kMargin;
+                const int64_t had = t->slots();
+                if (!t->lend(need > scratch ? need - scratch : 0)) continue;
                 lent_ = lent_ || t->slots() < had;
+                room = true;
+                slot_of = slot;
                 break;
             }
+            // the rungs halve down to the ring's shortest chunk, not past it: a prompt of, say, 1700 tokens is one
+            // rung and then halves under the floor, so without this the shortest chunk is never asked for.
+            if (want == kRingTokens) break;
+            want = std::max(want / 2, kRingTokens);
         }
+        // Nothing was given: the ask the line below prints is the pack's median again, and the ring stays shut.
+        if (!room) pm->set_ring_slot_cap(0);
     }
-    if (!pm->open_ring())
+    if (!room || !pm->open_ring()) {
         basalt::log::info("basalt glm5next session", "no room for the expert ring (%.2f GiB): the prompt stages its experts per launch",
                           pm->ring_bytes() / 1073741824.0);
+        return;
+    }
+    if (slot_of && slot_of < pm->max_ring_slot())
+        basalt::log::info("basalt glm5next session",
+                          "the expert ring's slot narrowed to %.2f GiB of the pack's median %.2f GiB: the experts past a "
+                          "slot read per launch",
+                          slot_of / 1073741824.0, pm->max_ring_slot() / 1073741824.0);
 }
 
 void GlmSession::end_prompt() {
