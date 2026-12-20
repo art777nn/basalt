@@ -121,6 +121,32 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
   loaded model; its answer is the model used last's, with each loaded model's in `models`.
 - `idle-sleep` and `idle-unload` apply to each model on its own. `POST /v1/unload` ends the model it names and keeps the others.
 
+## Holding a model unloaded
+
+`no-auto-load` (a model's entry) keeps a model off the cards until it is asked for by name. A request that finds it
+unloaded is answered at once, and the model that is loaded keeps serving:
+
+```json
+{
+  "version": 2,
+  "models": [
+    { "alias": "Qwen4", "model": "qwen4-35b-a3b.basalt", "gpu": "0" },
+    { "alias": "Gemma", "model": "gemma-4-31b.basalt", "gpu": "0", "no-auto-load": true }
+  ]
+}
+```
+
+- `POST /v1/load` with `{"model": NAME}` loads it either way, and so does the server's own start load (`lazy` off with
+  that model first). What the setting blocks is only what a request may start.
+- A sleeping model is not an unloaded one: after `idle-sleep` or `POST /sleep` its next request wakes it as usual, in
+  seconds. `POST /v1/unload` puts it back under the setting.
+- The answer is `503 server_error` naming the model and the call that loads it, given before anything is ended: the
+  model holding those cards keeps serving. Requests for it queue as any other request does, so `queue-timeout` and
+  `max-queue` do not hide it. `/v1/status` reports `auto_load: false` while a model is held.
+- This is how a model that is never the intended target stays out of the way: an agent pointed at it is refused instead
+  of ending the model its cards hold. `min-free-vram-mib` is the opposite check, and a weak one here: it runs after the
+  model on the cards has ended, so it only notices VRAM held by a program outside Basalt.
+
 ## Queue limits
 
 Requests that wait for their model's turn (a swap, or a model that must finish first) queue without a limit by default.

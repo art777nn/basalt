@@ -237,9 +237,11 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
-        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
+        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "",
+                       explicit: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
-            its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
+            its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone).
+            `explicit` is POST /load asking for a model by name, which a `no-auto-load` model takes."""
             live = self.live
             prefix = ""
             if live is not None and not live.session and self.svc in router.pools:
@@ -257,7 +259,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             break
                     prefix = "".join(chunks)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix)
+                                    prefix=prefix, explicit=explicit)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, router.poll_s(self.turn, TURN_POLL_S)):
@@ -603,7 +605,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if path == "/load":                              # load ahead of a request
                 self.svc = router.shown()
                 try:
-                    self._take_turn()
+                    self._take_turn(explicit=True)
                     router.load(self.svc)
                     self._json(200, {"status": "loaded"})
                 except (GpuBusy, EngineStuck, EngineDied) as e:
@@ -668,18 +670,18 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         if result == "busy":
                             raise ModelBusy("a request is running or queued")
                     elif target in router.pools or target.loading:                 # a load in progress: wait for it like any request
-                        self._take_turn()
+                        self._take_turn(explicit=True)
                         router.load(target)
                         result = "loaded"
                     else:
-                        self._take_turn()                # another model's turn: this load waits for it
+                        self._take_turn(explicit=True)     # another model's turn: this load waits for it
                         if not target.fifo.acquire(blocking=False):
                             raise ModelBusy("a request is running or queued")
                         try:
                             with target.status_lock:
                                 if target.status.get("busy") or target.status.get("queued"):
                                     raise ModelBusy("a request is running or queued")
-                            target.ensure_loaded()
+                            target.ensure_loaded(explicit=True)
                             target.last_request_at = time.time()
                         finally:
                             target.fifo.release()

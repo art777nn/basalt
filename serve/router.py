@@ -69,16 +69,21 @@ def gib(mib: int) -> str:
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix")
+    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix", "explicit")
 
-    def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = ""):
+    def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None,
+                 prefix: str = "", explicit: bool = False):
         self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
         self.replica, self.generation, self.session = svc, generation, session
         self.prefix = prefix[:POOL_PREFIX_CHARS]
+        # the load the server was asked for by name (POST /load, its own start load): a `no-auto-load` model takes it
+        self.explicit = explicit
 
 
 def load_failure(name: str, e: Exception) -> Exception:
     """The error a waiting request gets for a failed load: the kind the API maps to its status, naming the model."""
+    if isinstance(e, ModelUnavailable):
+        return e                                        # a refusal naming the model and the call that loads it
     text = f"{name} did not load: {e}"
     if isinstance(e, EngineStartError):
         return EngineStartError(text, e.log)
@@ -172,6 +177,14 @@ class Router(RouterStatus):
             out += ([s for s in rest if not self.busy[s]] + [s for s in rest if self.busy[s]])[:over]
         return out
 
+    def _refuses_a_load(self, svc) -> bool:
+        """Whether `svc` is `no-auto-load` with none of its replicas running: answering its request would start it,
+        so the request is refused here, before its turn can plan a swap. Caller holds the lock."""
+        if not getattr(svc, "no_auto_load", False) or any(t.svc is svc for t in self.queue):
+            return False                    # a load of it is on its way: the waiting request takes its result
+        return all(not r.loaded() and not r.loading and not r.external_sleep
+                   and getattr(r.engine, "asleep", False) is not True for r in self.replicas_for(svc))
+
     def _held_back(self, svc) -> bool:
         """Whether turns for `svc` wait rather than go: it is not loaded, being unloaded or swapped out, or the first
         waiting request for a model not loaded, queued before any of its own, needs it gone. Caller holds the lock."""
@@ -187,8 +200,9 @@ class Router(RouterStatus):
         return False
 
     def load(self, svc) -> None:
+        """POST /load: the model asked for by name, which a `no-auto-load` model takes."""
         for replica in self.replicas_for(svc):
-            replica.load()
+            replica.load(explicit=True)
 
     @property
     def front(self):
@@ -312,11 +326,13 @@ class Router(RouterStatus):
             out["paused"] = True
         return out
 
-    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "") -> Turn:
-        """Take a turn for a model. Select the generation replica when the turn is granted."""
+    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "",
+             explicit: bool = False) -> Turn:
+        """Take a turn for a model. Select the generation replica when the turn is granted. `explicit` is a load asked
+        for by name (POST /load, the server's own start load): the one a `no-auto-load` model takes."""
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
-        turn = Turn(svc, generation=generation, session=key, prefix=prefix)
+        turn = Turn(svc, generation=generation, session=key, prefix=prefix, explicit=explicit)
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
@@ -324,6 +340,9 @@ class Router(RouterStatus):
                 turn.state, turn.error = FAILED, ServerPaused("the server is paused; POST /wake to serve requests again")
             elif self.slept or self._sleep_control:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
+            elif not explicit and self._refuses_a_load(svc):
+                # named in a request, but held off the cards: refuse before anything is ended to make room for it
+                turn.state, turn.error = FAILED, svc.hold_refusal()
             elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue):
                 self._grant(turn)
             elif self.max_queue and sum(t.holds for t in self.queue) >= self.max_queue:
@@ -338,13 +357,13 @@ class Router(RouterStatus):
         return turn
 
     def preload(self, svc) -> None:
-        """Load `svc` through the queue, with no request behind it."""
+        """Load `svc` through the queue, with no request behind it: a load the server asked for, by name."""
         with self.cv:
             if self.paused:
                 raise ServerPaused("the server is paused; POST /wake before loading a model")
             if self.slept or self._sleep_control:
                 raise GpuBusy("GPU control is held; POST /wake before loading a model")
-            self.queue.append(Turn(svc, holds=False))
+            self.queue.append(Turn(svc, holds=False, explicit=True))
             self._start_worker()
             self.cv.notify_all()
 
@@ -759,16 +778,17 @@ class Router(RouterStatus):
         self.cv.notify_all()
 
     def _next_swap(self):
-        """(the model to load next, the loaded models it ends) once its swap may start, else None; the queued requests
-        of loaded models that nothing holds back go first. Caller holds the lock."""
+        """(the model to load next, the loaded models it ends, whether a load asked for by name drives it) once its
+        swap may start, else None; the queued requests of loaded models that nothing holds back go first.
+        Caller holds the lock."""
         for svc in dict.fromkeys(t.svc for t in self.queue):
             if not self._held_back(svc):
                 self._grant_batch(svc)
-        head = next((t.svc for t in self.queue if t.svc not in self.active), None)
-        if head is None or self._unloading:
+        front = next((t for t in self.queue if t.svc not in self.active), None)
+        if front is None or self._unloading:
             return None
-        victims = self._victims(head)
-        return None if any(self.busy[v] for v in victims) else (head, victims)
+        victims = self._victims(front.svc)
+        return None if any(self.busy[v] for v in victims) else (front.svc, victims, front.explicit)
 
     def _run(self) -> None:
         while True:
@@ -780,11 +800,11 @@ class Router(RouterStatus):
                     if step is not None:
                         break
                     self.cv.wait()
-                head, victims = step
+                head, victims, explicit = step
                 self.swap = {"svc": head, "from": ", ".join(v.model for v in victims) or None, "victims": victims,
                              "phase": "unloading" if victims else "loading", "since": time.time()}
                 waiting = len(self.queue)
-            failure = self._swap(victims[0] if victims else None, head, waiting, victims[1:])
+            failure = self._swap(victims[0] if victims else None, head, waiting, victims[1:], explicit=explicit)
             with self.cv:
                 if failure is None:
                     self.active[head] = None
@@ -797,8 +817,9 @@ class Router(RouterStatus):
                 self.swap = None
                 self.cv.notify_all()
 
-    def _swap(self, old, new, waiting: int, more=()) -> Exception | None:
-        """End `old` and `more` (park them, with a cache), start `new` (wake it, when parked); the failure, or None."""
+    def _swap(self, old, new, waiting: int, more=(), explicit: bool = False) -> Exception | None:
+        """End `old` and `more` (park them, with a cache), start `new` (wake it, when parked); the failure, or None.
+        `explicit` is the load asked for by name, the one a `no-auto-load` model takes."""
         t = time.time()
         victims = [v for v in (old, *more) if v is not None]
         replicas = self.replicas_for(new)
@@ -827,7 +848,7 @@ class Router(RouterStatus):
                         self.active.pop(v, None)
                     self.swap["phase"] = "loading"
             for replica in replicas:
-                replica.load()
+                replica.load(explicit=explicit)
                 loaded.append(replica)
                 replica.loading = False
         except Exception as e:  # noqa: BLE001 - fail the waiting batch and leave the other models servable

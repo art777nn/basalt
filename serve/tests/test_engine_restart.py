@@ -91,6 +91,19 @@ class SharingTheGpu(unittest.TestCase):
         self.assertEqual(self.req("/load", {}), (200, {"status": "loaded"}))
         self.assertEqual(self.engine.starts, 1)
 
+    def test_no_auto_load_refuses_until_the_named_load(self):
+        self.svc.no_auto_load = True
+        self.svc.unload()
+        s, b = self.chat()
+        self.assertEqual(s, 503)
+        self.assertIn("no-auto-load", b["error"]["message"])
+        self.assertIn("/v1/load", b["error"]["message"])
+        self.assertFalse(self.engine.alive())
+        self.assertEqual(self.req("/load", {}), (200, {"status": "loaded"}))   # asked for by name: it loads
+        self.assertTrue(self.engine.alive())
+        self.assertEqual(self.chat()[0], 200)
+        self.assertEqual(self.engine.starts, 1)
+
     def test_unload_refused_while_a_request_runs(self):
         with self.svc.fifo:
             self.assertEqual(self.svc.unload(), "busy")

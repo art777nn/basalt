@@ -107,6 +107,21 @@ class TwoAtOnce(CoResident):
 
 
 class Eviction(CoResident):
+    def test_a_held_model_is_refused_before_the_loaded_one_loses_its_card(self):
+        self.svcs["C"].gpu_indices = [0]                     # C would take A's card, as on one GPU
+        self.chat("A")
+        self.svcs["C"].no_auto_load = True
+        status, body = self.chat("C")
+        self.assertEqual(status, 503)
+        self.assertIn("no-auto-load", json.loads(body)["error"]["message"])
+        self.assertEqual(self.ends(), [])                    # nothing was ended to make room for it
+        self.assertEqual(self.loaded(), ["A"])
+        self.assertEqual(self.chat("A")[0], 200)             # and A keeps serving
+        self.assertEqual(self.post("/v1/load", {"model": "C"})[0], 200)      # asked for by name, it loads
+        self.assertEqual(self.ends(), ["A"])
+        self.assertEqual(self.loaded(), ["C"])
+        self.assertEqual(self.chat("C")[0], 200)
+
     def test_the_least_recently_used_idle_model_makes_room_when_the_count_is_full(self):
         for name in ("A", "B", "A"):
             self.chat(name)

@@ -383,6 +383,7 @@ class ServiceCore:
         self.idle_unload_s = 0
         self.idle_sleep_s = 0
         self.min_free_vram_mib = 0
+        self.no_auto_load = False                        # a request never loads it: POST /v1/load or the start's own does
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)

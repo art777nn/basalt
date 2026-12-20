@@ -647,6 +647,9 @@ thinking-temperature.doc = {type = "number >= 0", default = "the model file's `s
 min-free-vram-mib.flag = {type = "int", scope = "entry"}
 min-free-vram-mib.help = "load an unloaded model only when this much VRAM is free, else answer 503"
 min-free-vram-mib.doc = {type = "integer", default = "off", text = "Load an unloaded model only when this much VRAM is free; else 503."}
+no-auto-load.flag = {action = "switch", scope = "entry"}
+no-auto-load.help = "never load this model because a request named it: answer 503 until POST /v1/load names it"
+no-auto-load.doc = {type = "switch", default = "off", text = "Hold the model unloaded: a request that finds it unloaded is refused with a 503 instead of loading it and ending the model on its cards. `POST /v1/load` and a server's own start load it either way, and a sleeping model wakes on its next request. [models](models.md#holding-a-model-unloaded)"}
 reasoning-effort.flag = {type = "lower", choices = ["none", "low", "medium", "high", "xhigh", "max"], scope = "entry"}
 reasoning-effort.help = "default reasoning effort for requests that name none (no effort, thinking switch or budget); unset, the model's template decides"
 reasoning-effort.doc = {type = "`none`, `low`, `medium`, `high`, `xhigh` or `max`", default = "unset (the template's default)", text = "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."}

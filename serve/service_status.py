@@ -337,7 +337,7 @@ class ServiceStatus:
         return {
             "service": "basalt", "model": self.model,
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
-            "auto_load": hasattr(self.engine, "restart") and not self.external_sleep,
+            "auto_load": hasattr(self.engine, "restart") and not self.external_sleep and not self.no_auto_load,
             "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},

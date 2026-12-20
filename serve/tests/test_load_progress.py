@@ -81,6 +81,7 @@ class StartFailureLog(unittest.TestCase):
         eng.restart.side_effect = EngineStartError("no room", "/x/engine.log")
         svc = Service.__new__(Service)
         svc.engine, svc.vision, svc.before_load, svc.min_free_vram_mib = eng, None, None, 0
+        svc.no_auto_load = False
         svc.vram_reserve, svc.model = None, "M"
         svc.stopping = threading.Event()
         out = io.StringIO()

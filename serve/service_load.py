@@ -6,7 +6,7 @@ import subprocess
 import threading
 import time
 
-from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy, WakeBlocked
+from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, WakeBlocked)
 from serve.util import vram
 from serve.api.grammar import grammar_spec, unenforced
 from serve.config import more_samplers_on
@@ -49,7 +49,7 @@ class ServiceLoad:
         def run():
             self.booting = True
             try:
-                self.load()
+                self.load(explicit=True)          # the start's own load: a `no-auto-load` model takes it too
             except (EngineDied, EngineStuck, GpuBusy):
                 pass                                    # kept in boot_error by ensure_loaded
             finally:
@@ -58,14 +58,28 @@ class ServiceLoad:
         self.load_kind, self.loading = "weights", True      # from the first poll, not from when the thread gets the fifo
         threading.Thread(target=run, daemon=True).start()
 
-    def ensure_loaded(self):
-        """Start the engine if it is not running, after the before_load hook and VRAM check. Caller holds fifo."""
+    def hold_refusal(self) -> ModelUnavailable:
+        """The refusal of a `no-auto-load` model a request would have to start: one line, and the error the API
+        answers with. `shown` keeps the router from calling a refusal a failed load."""
+        print(f"[server] refused: {self.model} is held unloaded (no-auto-load), "
+              f'POST /v1/load {{"model": "{self.model}"}} loads it', flush=True)
+        e = ModelUnavailable(f"{self.model} is held unloaded (no-auto-load): a request does not load it, "
+                             f'POST /v1/load {{"model": "{self.model}"}} does')
+        e.shown = True
+        return e
+
+    def ensure_loaded(self, explicit=False):
+        """Start the engine if it is not running, after the before_load hook and VRAM check. Caller holds fifo.
+        `explicit` is the load asked for by name (POST /load) or by the server at start: the only loads a
+        `no-auto-load` model takes; a sleeping model wakes either way."""
         if self.external_sleep:
             raise GpuBusy("the model was put to sleep externally; POST /wake before using it")
         if self.boot_error is not None:
             raise EngineStartError(str(self.boot_error), self.boot_error.log)
         if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
             return
+        if self.no_auto_load and not explicit and getattr(self.engine, "asleep", False) is not True:
+            raise self.hold_refusal()
         self.load_kind = "wake" if getattr(self.engine, "asleep", False) is True else "weights"
         self.loading = True
         try:
@@ -310,14 +324,15 @@ class ServiceLoad:
             return None
         return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format, parallel)
 
-    def load(self):
-        """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""
+    def load(self, explicit=False):
+        """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy. `explicit` is the
+        load asked for by name, the one a `no-auto-load` model takes."""
         # keeps the idle thread from unloading before this request starts
         self.last_request_at = time.time()
         if not self.external_sleep and self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
             return
         with self.fifo:
-            self.ensure_loaded()
+            self.ensure_loaded(explicit=explicit)
 
     def wait_load(self):
         """Hold the caller until a running load or wake ends, on the same fifo as a request; raises the load's error."""
